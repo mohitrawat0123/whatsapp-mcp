@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand"
+	mrand "math/rand"
 	"net/http"
 	"os"
 	"os/signal"
@@ -49,7 +52,7 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -206,6 +209,28 @@ type SendMessageRequest struct {
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
+	}
+
+	// Only the allowed personal chat may be messaged
+	recipientUser := strings.TrimPrefix(strings.TrimSpace(recipient), "+")
+	if at := strings.Index(recipientUser, "@"); at >= 0 {
+		if recipientUser[at+1:] != types.DefaultUserServer {
+			return false, "Recipient not allowed"
+		}
+		recipientUser = recipientUser[:at]
+	}
+	if !numberAllowed(recipientUser) {
+		return false, "Recipient not allowed"
+	}
+	recipient = recipientUser
+
+	// Media may only be read from the outbox directory
+	if mediaPath != "" {
+		safePath, err := resolveOutboxPath(mediaPath)
+		if err != nil {
+			return false, fmt.Sprintf("Media path not allowed: %v", err)
+		}
+		mediaPath = safePath
 	}
 
 	// Create JID for recipient
@@ -408,8 +433,112 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// Whitelist configuration, loaded from the environment / .env file by
+// loadWhitelistConfig. When whitelistEnabled is false every chat is allowed.
+var (
+	whitelistEnabled  bool
+	allowedChatPhones = map[string]bool{}
+)
+
+// parseDotEnv reads simple KEY=VALUE lines from path. Missing file is not an error.
+func parseDotEnv(path string) map[string]string {
+	out := map[string]string{}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return out
+}
+
+// loadWhitelistConfig reads WHATSAPP_WHITELIST_ENABLED and
+// WHATSAPP_ALLOWED_NUMBERS (comma separated, digits with country code) from
+// the process environment, falling back to ./.env. Real env vars win.
+func loadWhitelistConfig() {
+	file := parseDotEnv(".env")
+	get := func(k string) string {
+		if v, ok := os.LookupEnv(k); ok {
+			return v
+		}
+		return file[k]
+	}
+	whitelistEnabled = strings.EqualFold(strings.TrimSpace(get("WHATSAPP_WHITELIST_ENABLED")), "true") ||
+		strings.TrimSpace(get("WHATSAPP_WHITELIST_ENABLED")) == "1"
+	allowedChatPhones = map[string]bool{}
+	for _, n := range strings.Split(get("WHATSAPP_ALLOWED_NUMBERS"), ",") {
+		var digits strings.Builder
+		for _, r := range n {
+			if r >= '0' && r <= '9' {
+				digits.WriteRune(r)
+			}
+		}
+		if digits.Len() > 0 {
+			allowedChatPhones[digits.String()] = true
+		}
+	}
+	if whitelistEnabled {
+		fmt.Printf("Whitelist ENABLED: %d allowed number(s)\n", len(allowedChatPhones))
+		if len(allowedChatPhones) == 0 {
+			fmt.Println("WARNING: whitelist enabled but WHATSAPP_ALLOWED_NUMBERS is empty - all chats will be blocked")
+		}
+	} else {
+		fmt.Println("Whitelist DISABLED: all chats are allowed (set WHATSAPP_WHITELIST_ENABLED=true to restrict)")
+	}
+}
+
+// startTime is when the bridge started; messages older than this are ignored.
+var startTime = time.Now()
+
+// numberAllowed reports whether a phone number passes the whitelist.
+func numberAllowed(phone string) bool {
+	return !whitelistEnabled || allowedChatPhones[phone]
+}
+
+// isAllowedChat reports whether jid is a whitelisted personal chat (always true when the whitelist is disabled), resolving
+// WhatsApp's anonymous @lid addresses to phone numbers where possible.
+func isAllowedChat(client *whatsmeow.Client, jid types.JID, alts ...types.JID) bool {
+	if !whitelistEnabled {
+		return true
+	}
+	if jid.Server == types.DefaultUserServer && allowedChatPhones[jid.User] {
+		return true
+	}
+	for _, alt := range alts {
+		if alt.Server == types.DefaultUserServer && allowedChatPhones[alt.User] {
+			return true
+		}
+	}
+	if jid.Server == types.HiddenUserServer && client != nil && client.Store != nil && client.Store.LIDs != nil {
+		if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), jid); err == nil && allowedChatPhones[pn.User] {
+			return true
+		}
+	}
+	return false
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+	// Only process the allowed personal chat
+	if !isAllowedChat(client, msg.Info.Chat, msg.Info.SenderAlt, msg.Info.RecipientAlt) {
+		return
+	}
+
+	// Ignore messages sent before the bridge started (already-received/offline backlog)
+	if msg.Info.Timestamp.Before(startTime) {
+		return
+	}
+
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -562,7 +691,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join("store", strings.NewReplacer(":", "_", "/", "_", "\\", "_", "..", "_").Replace(chatJID))
 	localPath := ""
 
 	// Get media info from the database
@@ -586,12 +715,17 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	if err := os.MkdirAll(chatDir, 0700); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a local path for the file. The filename comes from the remote
+	// sender, so strip any directory components to prevent path traversal.
+	filename = filepath.Base(filepath.Clean("/" + filename))
+	if filename == "/" || filename == "." || filename == "" {
+		return false, "", "", "", fmt.Errorf("invalid media filename")
+	}
+	localPath = filepath.Join(chatDir, filename)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -641,13 +775,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
 
 	// Save the downloaded media to file
-	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
+	if err := os.WriteFile(localPath, mediaData, 0600); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
@@ -675,13 +809,97 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// Directory the bridge may read outgoing media from.
+const outboxDir = "store/outbox"
+
+// resolveOutboxPath returns the absolute, symlink-resolved path of p, and
+// fails unless it is a regular file inside the outbox directory.
+func resolveOutboxPath(p string) (string, error) {
+	if err := os.MkdirAll(outboxDir, 0700); err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(outboxDir)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("file not found")
+	}
+	if !strings.HasPrefix(real, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("file must be inside %s", outboxDir)
+	}
+	if info, err := os.Stat(real); err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	return real, nil
+}
+
+// loadOrCreateAPIToken returns the shared secret the MCP server must present.
+func loadOrCreateAPIToken() (string, error) {
+	const path = "store/api_token"
+	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
+		return strings.TrimSpace(string(b)), nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(buf)
+	if err := os.WriteFile(path, []byte(tok), 0600); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
+// authorizeRequest enforces POST + JSON + no browser Origin + loopback Host +
+// bearer token. It writes the error response and returns false on failure.
+func authorizeRequest(w http.ResponseWriter, r *http.Request, token string, port int) bool {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	// Block browsers (CSRF) and DNS rebinding
+	if r.Header.Get("Origin") != "" {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return false
+	}
+	if r.Host != fmt.Sprintf("127.0.0.1:%d", port) && r.Host != fmt.Sprintf("localhost:%d", port) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return false
+	}
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return true
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	token, err := loadOrCreateAPIToken()
+	if err != nil {
+		fmt.Printf("Failed to set up API token, REST API disabled: %v\n", err)
+		return
+	}
+	mux := http.NewServeMux()
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeRequest(w, r, token, port) {
 			return
 		}
 
@@ -724,10 +942,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeRequest(w, r, token, port) {
 			return
 		}
 
@@ -775,18 +991,23 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	// Bind to loopback only
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.ListenAndServe(serverAddr, mux); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
 }
 
 func main() {
+	// New files (databases, media) are private to this user
+	syscall.Umask(0077)
+	loadWhitelistConfig()
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -795,19 +1016,19 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -842,8 +1063,8 @@ func main() {
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
-			// Process history sync events
-			handleHistorySync(client, messageStore, v, logger)
+			// Only new messages are read: past history is intentionally ignored
+			logger.Infof("Ignoring history sync with %d conversations (new messages only)", len(v.Data.Conversations))
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -973,7 +1194,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1209,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
@@ -1022,6 +1243,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		jid, err := types.ParseJID(chatJID)
 		if err != nil {
 			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
+			continue
+		}
+
+		if !isAllowedChat(client, jid) {
 			continue
 		}
 
@@ -1306,7 +1531,7 @@ func placeholderWaveform(duration uint32) []byte {
 	waveform := make([]byte, waveformLength)
 
 	// Seed the random number generator for consistent results with the same duration
-	rand.Seed(int64(duration))
+	mrand.Seed(int64(duration))
 
 	// Create a more natural looking waveform with some patterns and variability
 	// rather than completely random values
@@ -1325,7 +1550,7 @@ func placeholderWaveform(duration uint32) []byte {
 		val += (baseAmplitude / 2) * math.Sin(pos*math.Pi*frequencyFactor*16)
 
 		// Add some randomness to make it look more natural
-		val += (rand.Float64() - 0.5) * 15
+		val += (mrand.Float64() - 0.5) * 15
 
 		// Add some fade-in and fade-out effects
 		fadeInOut := math.Sin(pos * math.Pi)
